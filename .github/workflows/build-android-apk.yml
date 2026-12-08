@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.btp-keystore
-          key: btp-android-keystore-v1
+          key: btp-android-keystore-v2
 
       - name: Prepare or generate persistent Android keystore
         env:
@@ -103,7 +103,7 @@ jobs:
           else
             echo "First run detected: generating new persistent Android signing keystore."
             STORE_PASS=$(openssl rand -hex 16)
-            KEY_PASS=$(openssl rand -hex 16)
+            KEY_PASS="$STORE_PASS"
             KEY_ALIAS="beyondthepalace"
 
             echo "::add-mask::$STORE_PASS"
@@ -132,6 +132,15 @@ jobs:
               GH_TOKEN="$GH_PAT" gh secret set ANDROID_KEY_ALIAS --body "$KEY_ALIAS" --repo "${{ github.repository }}"
               GH_TOKEN="$GH_PAT" gh secret set ANDROID_KEY_PASSWORD --body "$KEY_PASS" --repo "${{ github.repository }}"
             fi
+          fi
+
+          KEYSTORE_TYPE=$(keytool -list -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" 2>/dev/null | sed -n 's/^Keystore type: //p')
+          if [ -z "$KEYSTORE_TYPE" ]; then
+            echo "Unable to validate Android keystore or store password." >&2
+            exit 1
+          fi
+          if [ "$KEYSTORE_TYPE" = "PKCS12" ]; then
+            KEY_PASS="$STORE_PASS"
           fi
 
           echo "::add-mask::$STORE_PASS"
