@@ -33,9 +33,11 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Typecheck TypeScript
         run: npm run lint
@@ -56,23 +58,19 @@ jobs:
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
             let xml = fs.readFileSync(manifestPath, "utf8");
-            if (!xml.includes("android:screenOrientation")) {
-              xml = xml.replace(
-                /<activity([^>]*android:name="[^"]*MainActivity"[^>]*)>/,
-                "<activity$1 android:screenOrientation=\"sensorLandscape\">"
-              );
-              fs.writeFileSync(manifestPath, xml, "utf8");
+            const activityPattern = /<activity\b([^>]*\bandroid:name="[^"]*MainActivity"[^>]*)>/;
+            const activity = xml.match(activityPattern);
+            if (!activity) {
+              throw new Error(`MainActivity was not found in ${manifestPath}`);
             }
+            const updated = activity[1].includes("android:screenOrientation")
+              ? activity[0].replace(/android:screenOrientation="[^"]*"/, "android:screenOrientation=\"sensorLandscape\"")
+              : `<activity${activity[1]} android:screenOrientation="sensorLandscape">`;
+            xml = xml.replace(activity[0], updated);
+            fs.writeFileSync(manifestPath, xml, "utf8");
           '
 
-      - name: Restore cached Android keystore
-        id: keystore-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.btp-keystore
-          key: btp-android-keystore-v1
-
-      - name: Prepare or generate persistent Android keystore
+      - name: Prepare or generate Android keystore
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           SECRET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -80,28 +78,30 @@ jobs:
           SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          KEYSTORE_DIR="$HOME/.btp-keystore"
-          KEYSTORE_FILE="$KEYSTORE_DIR/release-keystore.jks"
-          ENV_FILE="$KEYSTORE_DIR/keystore.env"
+          KEYSTORE_DIR="$RUNNER_TEMP/btp-keystore"
+          KEYSTORE_FILE="$KEYSTORE_DIR/release-keystore.p12"
           mkdir -p "$KEYSTORE_DIR"
           chmod 700 "$KEYSTORE_DIR"
 
-          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+          if [ -n "$SECRET_KEYSTORE_B64" ] || [ -n "$SECRET_STORE_PASS" ] || [ -n "$SECRET_KEY_ALIAS" ] || [ -n "$SECRET_KEY_PASS" ]; then
             echo "Using keystore from repository secrets."
-            KEYSTORE_FILE="$RUNNER_TEMP/release-keystore.jks"
-            echo "$SECRET_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            if [ -z "$SECRET_STORE_PASS" ] || [ -z "$SECRET_KEY_ALIAS" ] || [ -z "$SECRET_KEY_PASS" ]; then
+              echo "::error::All four Android signing secrets must be configured together."
+              exit 1
+            fi
+            if [ -z "$SECRET_KEYSTORE_B64" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 must be set when other Android signing secrets are configured."
+              exit 1
+            fi
+            printf '%s' "$SECRET_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
             chmod 600 "$KEYSTORE_FILE"
             STORE_PASS="$SECRET_STORE_PASS"
             KEY_ALIAS="$SECRET_KEY_ALIAS"
             KEY_PASS="$SECRET_KEY_PASS"
-          elif [ -f "$KEYSTORE_FILE" ] && [ -f "$ENV_FILE" ]; then
-            echo "Reusing existing keystore restored from workflow cache."
-            # shellcheck disable=SC1090
-            source "$ENV_FILE"
           else
-            echo "First run detected: generating new persistent Android signing keystore."
+            echo "No signing keystore secrets configured; generating a temporary keystore for this run."
             STORE_PASS=$(openssl rand -hex 16)
-            KEY_PASS=$(openssl rand -hex 16)
+            KEY_PASS="$STORE_PASS"
             KEY_ALIAS="beyondthepalace"
 
             echo "::add-mask::$STORE_PASS"
@@ -115,13 +115,12 @@ jobs:
               -validity 10000 \
               -alias "$KEY_ALIAS" \
               -storepass "$STORE_PASS" \
-              -keypass "$KEY_PASS" \
+              -keypass "$STORE_PASS" \
               -dname "CN=Beyond the Palace, OU=Devgarh Studio, O=Devgarh, L=Devgarh, S=MP, C=IN"
 
-            printf 'STORE_PASS=%q\nKEY_ALIAS=%q\nKEY_PASS=%q\n' "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > "$ENV_FILE"
-            chmod 600 "$KEYSTORE_FILE" "$ENV_FILE"
+            chmod 600 "$KEYSTORE_FILE"
 
-            if [ -n "$GH_PAT" ]; then
+            if [ -n "$GH_PAT" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
               echo "Saving generated keystore into GitHub Repository Secrets for permanent persistence."
               KEYSTORE_B64=$(base64 -w 0 "$KEYSTORE_FILE")
               echo "::add-mask::$KEYSTORE_B64"
